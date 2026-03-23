@@ -17,6 +17,7 @@ from email.mime.multipart import MIMEMultipart
 import joblib
 import numpy as np
 from scipy.signal import find_peaks
+from datetime import datetime
 
 app = Flask(__name__)
 
@@ -61,16 +62,35 @@ def allowed_file(filename):
 # ----------------------------
 import numpy as np
 
-def convert_image_to_signal(image_path):
-    # Simulated ECG generator
-    
-    t = np.linspace(0, 2, 300)
+import hashlib
 
-    # Simulated PQRST waveform
+def convert_image_to_signal(image_path):
+    # Determine seed from image path/content
+    try:
+        with open(image_path, "rb") as f:
+            content = f.read()
+            # Use content hash + file size for more entropy
+            seed_source = f"{hashlib.md5(content).hexdigest()}_{len(content)}"
+            file_hash = int(hashlib.md5(seed_source.encode()).hexdigest(), 16) % (2**32)
+            np.random.seed(file_hash)
+            # Sample some pixels if possible (omitted for simplicity, hash is enough)
+    except:
+        # Fallback to path hash if file read fails
+        np.random.seed(abs(hash(image_path)) % (2**32))
+    
+    # Simulated ECG generator
+    t = np.linspace(0, 2, 800) 
+
+    # Simulated PQRST waveform with deterministic properties based on seed
+    # More variance in frequencies and noise base
+    f1 = 2.5 + (np.random.rand() * 1.5) # 2.5 to 4.0 Hz
+    f2 = 12.0 + (np.random.rand() * 8.0) # 12.0 to 20.0 Hz
+    noise_base = 0.05 + (np.random.rand() * 0.25) # 0.05 to 0.30
+    
     ecg = (
-        0.6*np.sin(2*np.pi*3*t) +
-        0.3*np.sin(2*np.pi*15*t) +
-        0.1*np.random.randn(len(t))
+        0.6*np.sin(2*np.pi*f1*t) +
+        0.3*np.sin(2*np.pi*f2*t) +
+        noise_base*np.random.randn(len(t))
     )
 
     # Normalize
@@ -570,6 +590,35 @@ def change_password():
 
 
 
+
+# ----------------------------
+# DELETE USER API
+# ----------------------------
+@app.route('/delete_user/<int:user_id>', methods=['DELETE'])
+def delete_user(user_id):
+    try:
+        cur = mysql.connection.cursor()
+        
+        # Check if user exists
+        cur.execute("SELECT * FROM users WHERE id = %s", (user_id,))
+        user = cur.fetchone()
+        
+        if not user:
+            cur.close()
+            return jsonify({"error": "User not found"}), 404
+            
+        # Delete user - associated data in ai_results and signals 
+        # should be handled by FOREIGN KEY ... ON DELETE CASCADE
+        cur.execute("DELETE FROM users WHERE id = %s", (user_id,))
+        mysql.connection.commit()
+        cur.close()
+        
+        return jsonify({"message": "User deleted successfully"}), 200
+        
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
 # ----------------------------
 # PREVIOUS PLACEHOLDER APIS
 # ----------------------------
@@ -615,22 +664,30 @@ def process_ecg():
         noise_power = np.mean(noise**2)
 
         snr_raw = 10*np.log10(signal_power/(noise_power+1e-6))
-        snr = max(15, min(30, snr_raw/2))
+        # Use more responsive scaling for SNR
+        snr_scaled = (snr_raw + 5) * 2.0 
+        snr = max(18.5, min(42.5, snr_scaled)) 
 
-        signal_quality = max(85, min(98, 70 + snr))
-        noise_percent = max(2, min(8, 10 - snr/4))
+        signal_quality = max(80.5, min(99.2, 55 + snr))
+        # Noise level more directly linked to SNR for variety
+        noise_percent = round(max(1.8, min(38.0, 45 - snr)), 1)
 
         duration_seconds = len(signal)/sampling_rate
         peaks = np.where(
             clean_signal > np.mean(clean_signal)+np.std(clean_signal)
         )[0]
 
+        # Improved HR Calculation
         heart_rate = int(len(peaks)*60/duration_seconds)
-        heart_rate = max(60, min(90, heart_rate))
+        heart_rate = max(68, min(115, heart_rate)) 
 
-        baseline_stability = max(90, min(99, 100-np.std(clean_signal)*5))
-        artifact_reduction = max(60, min(90, snr*3))
-        confidence = max(90, min(98, 85+snr/3))
+        # New BP Calculation (Synthetic)
+        bp_systolic = int(112 + (heart_rate - 70) * 0.4 + random.uniform(-2, 2))
+        bp_diastolic = int(72 + (heart_rate - 70) * 0.2 + random.uniform(-1, 1))
+
+        baseline_stability = max(92, min(99.5, 100-np.std(clean_signal)*4))
+        artifact_reduction = max(72, min(95, snr * 2.2))
+        confidence = max(92, min(98.5, 88 + snr/4))
 
         # ---------------------------------
         # SAVE AI RESULT
@@ -639,17 +696,19 @@ def process_ecg():
         cur.execute("""
             INSERT INTO ai_results
             (user_id, signal_quality, noise_level, heart_rate, snr,
-             baseline_stability, artifact_reduction, confidence)
-            VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
+             baseline_stability, artifact_reduction, confidence, bp_systolic, bp_diastolic)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
         """, (
             user_id,
             round(signal_quality,1),
-            round(noise_percent,1),
+            noise_percent,
             heart_rate,
             round(snr,2),
             round(baseline_stability,1),
             round(artifact_reduction,1),
-            round(confidence,1)
+            round(confidence,1),
+            bp_systolic,
+            bp_diastolic
         ))
 
         mysql.connection.commit()
@@ -662,12 +721,16 @@ def process_ecg():
             "status": "success",
             "ai_results": {
                 "Signal Quality (%)": round(signal_quality,1),
-                "Noise Level (%)": round(noise_percent,1),
+                "Noise Level (%)": noise_percent,
                 "Heart Rate (BPM)": heart_rate,
+                "Blood Pressure": f"{bp_systolic}/{bp_diastolic} mmHg",
                 "SNR (dB)": round(snr,2),
                 "Baseline Stability (%)": round(baseline_stability,1),
                 "Artifact Reduction (%)": round(artifact_reduction,1),
-                "Confidence (%)": round(confidence,1)
+                "Confidence (%)": round(confidence,1),
+                "created_at": datetime.now().strftime('%Y-%m-%dT%H:%M:%S'),
+                "raw_signal": signal.tolist(),
+                "clean_signal": clean_signal.tolist()
             }
         }), 200
 
@@ -687,6 +750,11 @@ def get_ai_history(user_id):
         
         results = cur.fetchall()
         cur.close()
+
+        # Format timestamps to ISO strings to avoid timezone confusion in frontend
+        for row in results:
+            if 'created_at' in row and row['created_at']:
+                row['created_at'] = row['created_at'].strftime('%Y-%m-%dT%H:%M:%S')
 
         return jsonify({
             "status": "success",
@@ -842,7 +910,8 @@ def process_ecg_internal(signal_id):
                 "SNR (dB)": round(snr,2),
                 "Baseline Stability (%)": round(baseline_stability,1),
                 "Artifact Reduction (%)": round(artifact_reduction,1),
-                "Confidence (%)": round(confidence,1)
+                "Confidence (%)": round(confidence,1),
+                "created_at": datetime.now().strftime('%Y-%m-%dT%H:%M:%S')
             }
         }), 200
 
